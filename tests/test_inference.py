@@ -52,6 +52,19 @@ def test_formatear_lista_envuelta_en_texto():
     assert es_error_de_parseo(parsed)
 
 
+def test_formatear_json_con_corchetes_en_prosa():
+    raw = "Ver nota [1] y luego:\n" + json.dumps(VALID_API)
+    parsed = formatear_respuesta_json(raw)
+    assert parsed["endpoint"] == VALID_API["endpoint"]
+    assert not es_error_de_parseo(parsed)
+
+
+def test_formatear_json_cercado_tras_corchetes():
+    raw = "Refs [docs]\n```json\n" + json.dumps(VALID_API) + "\n```"
+    parsed = formatear_respuesta_json(raw)
+    assert parsed["method"] == "GET"
+
+
 def test_formatear_respuesta_no_string():
     parsed = formatear_respuesta_json(None)
     assert es_error_de_parseo(parsed)

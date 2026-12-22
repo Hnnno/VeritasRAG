@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import json
 import os
+import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ Siempre responde con un objeto JSON válido que incluya: endpoint, method, heade
 Nunca añadas explicaciones adicionales fuera del JSON."""
 
 ATTN_CHOICES = ("auto", "flash_attention_2", "sdpa", "eager")
+GENERATION_MARKER_RE = re.compile(r"\{%-?\s*generation\s*-?%\}")
 
 
 # ==============================================================================
@@ -238,7 +240,7 @@ def assistant_only_loss_supported(tokenizer: Any) -> bool:
     para no abortar SFTTrainer después de cargar el modelo.
     """
     template = getattr(tokenizer, "chat_template", None) or ""
-    if "generation" in template:
+    if GENERATION_MARKER_RE.search(template):
         return True
 
     try:

@@ -278,6 +278,29 @@ def _as_dict_or_error(parsed: Any, raw: Any) -> dict[str, Any]:
     return _parse_error(raw)
 
 
+def _extraer_primer_json(texto: str) -> Any:
+    """
+    Devuelve el primer valor JSON completo embebido en texto.
+
+    Ignora corchetes de prosa que no forman un JSON válido. Si el primer
+    valor parseable es una lista de objetos, se devuelve la lista para que
+    el llamador la rechace en lugar de extraer el objeto interno.
+    """
+    decoder = json.JSONDecoder()
+    for indice, caracter in enumerate(texto):
+        if caracter not in "[{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(texto, indice)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list) and any(isinstance(item, dict) for item in parsed):
+            return parsed
+    return None
+
+
 def formatear_respuesta_json(respuesta: Any) -> dict:
     """
     Intenta parsear la respuesta del modelo como JSON válido.
@@ -297,21 +320,11 @@ def formatear_respuesta_json(respuesta: Any) -> dict:
     except json.JSONDecodeError:
         pass
 
-    inicio_lista = texto.find("[")
-    inicio = texto.find("{")
-    # Si la primera estructura JSON es una lista, no extraer el objeto interno.
-    if inicio_lista != -1 and (inicio == -1 or inicio_lista < inicio):
+    extraido = _extraer_primer_json(texto)
+    if isinstance(extraido, dict):
+        return extraido
+    if isinstance(extraido, list):
         return _parse_error(respuesta)
-
-    fin = texto.rfind("}") + 1
-
-    if inicio != -1 and fin > inicio:
-        try:
-            parsed = json.loads(texto[inicio:fin])
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
 
     if "```json" in respuesta:
         try:

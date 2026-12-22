@@ -226,6 +226,14 @@ def test_assistant_only_loss_detecta_marcadores():
     assert assistant_only_loss_supported(Tok()) is True
 
 
+def test_assistant_only_loss_no_confunde_generation_prompt():
+    class Tok:
+        chat_template = "{% if add_generation_prompt %}{{ bos_token }}{% endif %}"
+
+    # add_generation_prompt no equivale a marcadores {% generation %}.
+    assert assistant_only_loss_supported(Tok()) is False
+
+
 def test_assistant_only_loss_sin_trl_ni_marcadores():
     class Tok:
         chat_template = "{{ messages }}"
