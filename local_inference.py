@@ -14,77 +14,42 @@ Requisitos mínimos de hardware para modelo 7B cuantizado a Q4_K_M:
     → AMD: ≥6GB VRAM con ROCm
     → Apple Silicon: comparte RAM entre CPU/GPU
 
-Velocidades de inferencia aproximadas (tokens/segundo):
-  ┌─────────────────────┬──────────────┐
-  │ Hardware            │ Tokens/seg   │
-  ├─────────────────────┼──────────────┤
-  │ CPU solo (8 cores)  │ 3-8 t/s      │
-  │ GTX 1660 (6GB)     │ 15-30 t/s    │
-  │ RTX 3060 (12GB)    │ 30-60 t/s    │
-  │ Apple M2            │ 20-40 t/s    │
-  └─────────────────────┴──────────────┘
-
 Instalación de dependencias:
-  # Para Ollama (backend A):
-  # 1. Descargar desde https://ollama.ai/download e instalar
-  # 2. ollama create api-specialist -f ./output/gguf/Modelfile
-  # 3. ollama serve (inicia el servidor en background)
-
-  # Para llama-cpp-python (backend B):
-  # CPU puro:
-  pip install llama-cpp-python
-  # Con soporte CUDA (GPU NVIDIA):
-  CMAKE_ARGS="-DLLAMA_CUDA=on" pip install llama-cpp-python --force-reinstall
-  # Con soporte Metal (GPU Apple):
-  CMAKE_ARGS="-DLLAMA_METAL=on" pip install llama-cpp-python --force-reinstall
+  pip install -r requirements.txt
+  # Para llama-cpp-python (backend B), ver README.md
 ==============================================================================
 """
 
-import json
-import time
-import sys
-from typing import Optional, Generator
+from __future__ import annotations
 
+import argparse
+import json
+import sys
+import time
+from collections.abc import Sequence
+from typing import Any
 
 # ==============================================================================
 # SECCIÓN 1: CONFIGURACIÓN DE LA INFERENCIA LOCAL
 # ==============================================================================
 
-# --- Selección del backend de inferencia ---
-# "ollama"    → usa el servidor Ollama local (debe estar ejecutándose)
-# "llama_cpp" → usa directamente la librería llama-cpp-python (sin servidor)
 BACKEND = "ollama"
 
-# --- Configuración del backend Ollama ---
-OLLAMA_BASE_URL = "http://localhost:11434"   # URL del servidor Ollama
-OLLAMA_MODEL_NAME = "api-specialist"         # Nombre del modelo importado en Ollama
+OLLAMA_BASE_URL = "http://localhost:11434"
+OLLAMA_MODEL_NAME = "api-specialist"
 
-# --- Configuración del backend llama.cpp directo ---
-# Ruta al archivo GGUF cuantizado (salida del script de cuantización)
 GGUF_MODEL_PATH = "./output/gguf/api-specialist-q4_k_m.gguf"
 
-# --- Parámetros de generación comunes para ambos backends ---
-# Estos parámetros controlan el comportamiento de la generación de texto
-
-# Número de capas del modelo a cargar en GPU (para llama.cpp)
-#   -1 = todas las capas en GPU (máxima velocidad, requiere más VRAM)
-#    0 = solo CPU (más lento pero funciona sin GPU)
-#   N  = N capas en GPU (balance entre velocidad y VRAM disponible)
-N_GPU_LAYERS = -1  # Cambiar a 0 si no tienes GPU compatible
-
-# Número de hilos CPU para la inferencia (llama.cpp)
-#   Recomendado: número de núcleos físicos (no lógicos/hyperthreading)
+N_GPU_LAYERS = -1
 N_THREADS = 8
-
-# Tamaño de la ventana de contexto en tokens
-#   Mayor contexto = más RAM, pero permite conversaciones más largas
 CONTEXT_SIZE = 2048
 
-# Instrucción del sistema que define el dominio del asistente
 SYSTEM_PROMPT = """Eres un asistente especializado en integración de APIs de e-commerce.
 Tu tarea es convertir instrucciones en lenguaje natural en llamadas API estructuradas.
 Siempre responde con un objeto JSON válido que incluya: endpoint, method, headers y body.
 Nunca añadas explicaciones adicionales fuera del JSON."""
+
+INTERNAL_PARSE_ERROR = "JSON inválido"
 
 
 # ==============================================================================
@@ -92,32 +57,9 @@ Nunca añadas explicaciones adicionales fuera del JSON."""
 # ==============================================================================
 
 class OllamaClient:
-    """
-    Cliente para interactuar con el servidor Ollama local.
-    
-    Ollama expone una API REST compatible con OpenAI en localhost:11434.
-    Ventajas:
-    - Gestión automática de GPU/CPU
-    - Soporte para múltiples modelos cargados simultáneamente
-    - API REST fácil de integrar con aplicaciones web
-    - Historial de conversación integrado
-    
-    Endpoints principales:
-    - POST /api/generate  → generación de texto (completion)
-    - POST /api/chat      → chat con historial de mensajes
-    - GET  /api/tags      → lista de modelos disponibles
-    - POST /api/pull      → descargar modelos del registro de Ollama
-    """
-    
+    """Cliente para interactuar con el servidor Ollama local."""
+
     def __init__(self, base_url: str = OLLAMA_BASE_URL, model: str = OLLAMA_MODEL_NAME):
-        """
-        Inicializa el cliente Ollama.
-        
-        Args:
-            base_url: URL base del servidor Ollama (por defecto localhost:11434)
-            model: Nombre del modelo a usar (debe estar importado en Ollama)
-        """
-        # Importación tardía: solo se importa 'requests' si usamos Ollama
         try:
             import requests
             self.requests = requests
@@ -125,44 +67,49 @@ class OllamaClient:
             print("✗ Librería 'requests' no encontrada.")
             print("  Instálala con: pip install requests")
             sys.exit(1)
-        
+
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.session = self.requests.Session()
-        
-        # Verifica la conexión con el servidor
         self._verificar_servidor()
-    
+
     def _verificar_servidor(self):
         """
         Verifica que el servidor Ollama está ejecutándose y el modelo está disponible.
         Imprime información útil de diagnóstico si hay problemas.
         """
         try:
-            # Consulta los modelos disponibles
             response = self.session.get(f"{self.base_url}/api/tags", timeout=5)
             response.raise_for_status()
-            
-            modelos = response.json().get("models", [])
-            nombres_modelos = [m["name"] for m in modelos]
-            
+
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("La respuesta de /api/tags no es un objeto JSON.")
+
+            modelos = payload.get("models", [])
+            if not isinstance(modelos, list):
+                modelos = []
+            nombres_modelos = [
+                m.get("name", "") for m in modelos if isinstance(m, dict)
+            ]
+
             print(f"✓ Servidor Ollama activo en {self.base_url}")
             print(f"  Modelos disponibles: {', '.join(nombres_modelos) or 'ninguno'}")
-            
-            # Advierte si el modelo solicitado no está disponible
+
             if not any(self.model in nombre for nombre in nombres_modelos):
                 print(f"\n⚠️  El modelo '{self.model}' no está disponible en Ollama.")
-                print(f"   Para importarlo, ejecuta:")
+                print("   Para importarlo, ejecuta:")
                 print(f"   ollama create {self.model} -f ./output/gguf/Modelfile")
-                
-        except self.requests.exceptions.ConnectionError:
-            print(f"✗ No se puede conectar al servidor Ollama en {self.base_url}")
+
+        except (self.requests.exceptions.RequestException, ValueError) as exc:
+            print(f"✗ No se puede verificar el servidor Ollama en {self.base_url}: {exc}")
             print("  Soluciones:")
             print("  1. Instalar Ollama: https://ollama.ai/download")
             print("  2. Iniciar el servidor: ollama serve")
             print("  3. Verificar que el puerto 11434 no está bloqueado")
+            print("  4. Comprobar que /api/tags responde JSON válido")
             sys.exit(1)
-    
+
     def generar(
         self,
         instruccion: str,
@@ -170,21 +117,6 @@ class OllamaClient:
         max_tokens: int = 512,
         stream: bool = False,
     ) -> str:
-        """
-        Genera una respuesta del modelo dado un prompt de instrucción.
-        
-        Usa el endpoint /api/chat con formato de mensajes para mantener
-        el system prompt separado del mensaje del usuario.
-        
-        Args:
-            instruccion: Instrucción del usuario en lenguaje natural
-            temperature: Temperatura de muestreo (0.0-1.0)
-            max_tokens: Número máximo de tokens a generar
-            stream: Si True, transmite la respuesta token por token
-        
-        Returns:
-            Respuesta completa del modelo como string
-        """
         payload = {
             "model": self.model,
             "messages": [
@@ -200,18 +132,17 @@ class OllamaClient:
                 "repeat_penalty": 1.1,
             }
         }
-        
+
         try:
             response = self.session.post(
                 f"{self.base_url}/api/chat",
                 json=payload,
-                timeout=120,  # 2 minutos de timeout para respuestas largas
+                timeout=120,
                 stream=stream
             )
             response.raise_for_status()
-            
+
             if stream:
-                # Modo streaming: imprime tokens conforme se generan
                 texto_completo = ""
                 for line in response.iter_lines():
                     if line:
@@ -221,18 +152,17 @@ class OllamaClient:
                             print(texto, end="", flush=True)
                             texto_completo += texto
                         if chunk.get("done", False):
-                            print()  # Nueva línea al terminar
+                            print()
                 return texto_completo
-            else:
-                # Modo estándar: espera la respuesta completa
-                data = response.json()
-                return data["message"]["content"]
-                
+
+            data = response.json()
+            return data["message"]["content"]
+
         except self.requests.exceptions.Timeout:
             print("✗ Timeout: La generación tardó más de 2 minutos.")
             print("  Considera reducir max_tokens o usar un modelo más pequeño.")
             return ""
-        except self.requests.exceptions.RequestException as e:
+        except (self.requests.exceptions.RequestException, ValueError, KeyError, TypeError) as e:
             print(f"✗ Error en la petición a Ollama: {e}")
             return ""
 
@@ -242,42 +172,16 @@ class OllamaClient:
 # ==============================================================================
 
 class LlamaCppClient:
-    """
-    Cliente para inferencia directa con llama-cpp-python (sin servidor).
-    
-    llama-cpp-python es un binding Python de llama.cpp que permite:
-    - Cargar y ejecutar modelos GGUF directamente en Python
-    - Sin necesidad de servidor externo
-    - Control preciso sobre el hardware (GPU layers, threads, etc.)
-    - Integración fácil en aplicaciones Python existentes
-    
-    Ventajas vs Ollama:
-    - No requiere proceso de servidor separado
-    - Más control sobre parámetros de bajo nivel
-    - Mejor para integración en aplicaciones Python
-    
-    Desventajas vs Ollama:
-    - Más difícil de instalar (compilación C++)
-    - No tiene API REST lista para usar
-    - Requiere cargar el modelo en cada proceso
-    """
-    
+    """Cliente para inferencia directa con llama-cpp-python (sin servidor)."""
+
     def __init__(
         self,
         model_path: str = GGUF_MODEL_PATH,
         n_gpu_layers: int = N_GPU_LAYERS,
         n_threads: int = N_THREADS,
         n_ctx: int = CONTEXT_SIZE,
+        chat_format: str | None = None,
     ):
-        """
-        Inicializa el cliente llama.cpp cargando el modelo en memoria.
-        
-        Args:
-            model_path: Ruta al archivo GGUF del modelo cuantizado
-            n_gpu_layers: Capas a cargar en GPU (-1=todas, 0=solo CPU)
-            n_threads: Hilos CPU para la inferencia
-            n_ctx: Tamaño de la ventana de contexto en tokens
-        """
         try:
             from llama_cpp import Llama
         except ImportError:
@@ -286,35 +190,35 @@ class LlamaCppClient:
             print("  Con GPU NVIDIA:        CMAKE_ARGS='-DLLAMA_CUDA=on' pip install llama-cpp-python")
             print("  Con GPU Apple:         CMAKE_ARGS='-DLLAMA_METAL=on' pip install llama-cpp-python")
             sys.exit(1)
-        
+
         import os
         if not os.path.exists(model_path):
             print(f"✗ Modelo GGUF no encontrado: {model_path}")
             print("  Ejecuta primero 'python quantize_to_gguf.py' para generar el GGUF.")
             sys.exit(1)
-        
+
         print(f"Cargando modelo GGUF desde: {model_path}")
         print(f"  Capas en GPU: {n_gpu_layers} (-1=todas)")
         print(f"  Hilos CPU: {n_threads}")
         print(f"  Contexto: {n_ctx} tokens")
+        print(f"  Chat format: {chat_format or 'plantilla del GGUF'}")
         print("  (La primera carga puede tardar 10-30 segundos...)")
-        
-        # Carga el modelo GGUF en memoria
-        # n_gpu_layers controla cuántas capas del transformer se cargan en VRAM
-        # Más capas en GPU = más rápido pero requiere más VRAM
-        self.llm = Llama(
-            model_path=model_path,
-            n_gpu_layers=n_gpu_layers,  # Capas en GPU
-            n_threads=n_threads,         # Hilos de CPU para capas en CPU
-            n_ctx=n_ctx,                 # Tamaño del contexto (ventana de atención)
-            n_batch=512,                 # Tokens procesados en paralelo en el prompt
-            verbose=False,               # True para logs detallados de llama.cpp
-            chat_format="chatml",        # Formato de chat: ChatML (para Qwen/Llama 3)
-                                         # Alternativas: "llama-2", "mistral-instruct"
-        )
-        
+
+        llama_kwargs = {
+            "model_path": model_path,
+            "n_gpu_layers": n_gpu_layers,
+            "n_threads": n_threads,
+            "n_ctx": n_ctx,
+            "n_batch": 512,
+            "verbose": False,
+        }
+        # None deja que llama.cpp use la plantilla embebida en el GGUF.
+        if chat_format:
+            llama_kwargs["chat_format"] = chat_format
+
+        self.llm = Llama(**llama_kwargs)
         print("✓ Modelo cargado exitosamente")
-    
+
     def generar(
         self,
         instruccion: str,
@@ -322,38 +226,22 @@ class LlamaCppClient:
         max_tokens: int = 512,
         stream: bool = False,
     ) -> str:
-        """
-        Genera una respuesta usando la interfaz de chat de llama.cpp.
-        
-        Args:
-            instruccion: Instrucción del usuario
-            temperature: Temperatura de muestreo (0.0 determinista, 1.0 creativo)
-            max_tokens: Máximo de tokens a generar en la respuesta
-            stream: Transmitir tokens conforme se generan (para UX más fluida)
-        
-        Returns:
-            Texto de respuesta generado por el modelo
-        """
-        # Formatea los mensajes en el formato de chat estándar
         mensajes = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": instruccion}
         ]
-        
-        # Genera la respuesta usando la interfaz de chat
-        # create_chat_completion aplica automáticamente la plantilla ChatML
+
         respuesta = self.llm.create_chat_completion(
             messages=mensajes,
             temperature=temperature,
             max_tokens=max_tokens,
-            top_p=0.9,           # Top-p sampling (nucleus sampling)
-            top_k=40,             # Top-k sampling
-            repeat_penalty=1.1,   # Penalización por repetición de tokens
+            top_p=0.9,
+            top_k=40,
+            repeat_penalty=1.1,
             stream=stream,
         )
-        
+
         if stream:
-            # Modo streaming: itera sobre chunks y los imprime en tiempo real
             texto_completo = ""
             for chunk in respuesta:
                 delta = chunk["choices"][0]["delta"]
@@ -361,98 +249,115 @@ class LlamaCppClient:
                     texto = delta["content"]
                     print(texto, end="", flush=True)
                     texto_completo += texto
-            print()  # Nueva línea al terminar el streaming
+            print()
             return texto_completo
-        else:
-            # Modo estándar: devuelve el texto de la primera opción
-            return respuesta["choices"][0]["message"]["content"]
+
+        return respuesta["choices"][0]["message"]["content"]
 
 
 # ==============================================================================
 # SECCIÓN 4: UTILIDADES DE EVALUACIÓN Y FORMATEO
 # ==============================================================================
 
-def formatear_respuesta_json(respuesta: str) -> dict:
+def _parse_error(respuesta: Any) -> dict[str, Any]:
+    return {"error": INTERNAL_PARSE_ERROR, "respuesta_cruda": respuesta}
+
+
+def es_error_de_parseo(respuesta_json: Any) -> bool:
+    """True solo para el error interno de parseo, no para cualquier clave 'error'."""
+    return (
+        isinstance(respuesta_json, dict)
+        and respuesta_json.get("error") == INTERNAL_PARSE_ERROR
+        and "respuesta_cruda" in respuesta_json
+    )
+
+
+def _as_dict_or_error(parsed: Any, raw: Any) -> dict[str, Any]:
+    if isinstance(parsed, dict):
+        return parsed
+    return _parse_error(raw)
+
+
+def formatear_respuesta_json(respuesta: Any) -> dict:
     """
     Intenta parsear la respuesta del modelo como JSON válido.
-    
-    El modelo está entrenado para responder solo con JSON, pero puede
-    incluir texto adicional o tener formato incorrecto en algunos casos.
-    Esta función extrae el JSON de la respuesta de forma robusta.
-    
-    Args:
-        respuesta: Texto crudo de la respuesta del modelo
-    
-    Returns:
-        Diccionario Python con el JSON parseado, o dict con error si falla
+
+    Acepta únicamente objetos JSON (dict). Listas, null, números y texto
+    inválido se reportan como error de parseo.
     """
-    # Estrategia 1: Parsear directamente como JSON
+    if not isinstance(respuesta, str):
+        return _parse_error(respuesta)
+
+    texto = respuesta.strip()
+    if not texto:
+        return _parse_error(respuesta)
+
     try:
-        return json.loads(respuesta.strip())
+        return _as_dict_or_error(json.loads(texto), respuesta)
     except json.JSONDecodeError:
         pass
-    
-    # Estrategia 2: Buscar el bloque JSON entre llaves
-    # El modelo podría incluir texto antes/después del JSON
-    inicio = respuesta.find("{")
-    fin = respuesta.rfind("}") + 1
-    
+
+    inicio = texto.find("{")
+    fin = texto.rfind("}") + 1
+
     if inicio != -1 and fin > inicio:
         try:
-            return json.loads(respuesta[inicio:fin])
+            parsed = json.loads(texto[inicio:fin])
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
             pass
-    
-    # Estrategia 3: Buscar bloque de código JSON (```json ... ```)
+
     if "```json" in respuesta:
         try:
             inicio_bloque = respuesta.find("```json") + 7
             fin_bloque = respuesta.find("```", inicio_bloque)
             if fin_bloque > inicio_bloque:
-                return json.loads(respuesta[inicio_bloque:fin_bloque].strip())
+                parsed = json.loads(respuesta[inicio_bloque:fin_bloque].strip())
+                if isinstance(parsed, dict):
+                    return parsed
         except json.JSONDecodeError:
             pass
-    
-    # Si ninguna estrategia funciona, retorna la respuesta cruda
-    return {"error": "JSON inválido", "respuesta_cruda": respuesta}
+
+    return _parse_error(respuesta)
 
 
-def evaluar_calidad_respuesta(respuesta_json: dict) -> dict:
+def evaluar_calidad_respuesta(respuesta_json: Any) -> dict:
     """
     Evalúa si la respuesta del modelo cumple con el formato esperado de la API.
-    
+
     Verifica que el JSON de respuesta contiene los campos obligatorios
     definidos por el contrato de la API: endpoint, method, headers y body.
-    
-    Args:
-        respuesta_json: Respuesta del modelo como diccionario Python
-    
-    Returns:
-        Diccionario con el resultado de la evaluación y los campos faltantes
     """
     campos_obligatorios = ["endpoint", "method", "headers", "body"]
-    campos_faltantes = []
-    
-    # Verifica la presencia de cada campo obligatorio
-    for campo in campos_obligatorios:
-        if campo not in respuesta_json:
-            campos_faltantes.append(campo)
-    
-    # Valida el método HTTP (debe ser un verbo estándar)
+    campos_faltantes = list(campos_obligatorios)
+
+    if not isinstance(respuesta_json, dict) or es_error_de_parseo(respuesta_json):
+        return {
+            "valido": False,
+            "campos_faltantes": campos_faltantes,
+            "metodo_valido": False,
+            "endpoint_valido": False,
+            "puntaje": 0.0,
+        }
+
+    campos_faltantes = [
+        campo for campo in campos_obligatorios if campo not in respuesta_json
+    ]
+
     metodos_validos = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-    metodo = respuesta_json.get("method", "").upper()
-    metodo_valido = metodo in metodos_validos
-    
-    # Verifica que el endpoint comienza con /api/
+    metodo = respuesta_json.get("method", "")
+    metodo_valido = isinstance(metodo, str) and metodo.upper() in metodos_validos
+
     endpoint = respuesta_json.get("endpoint", "")
-    endpoint_valido = endpoint.startswith("/api/")
-    
+    endpoint_valido = isinstance(endpoint, str) and endpoint.startswith("/api/")
+
     es_valido = (
         len(campos_faltantes) == 0 and
         metodo_valido and
         endpoint_valido
     )
-    
+
     return {
         "valido": es_valido,
         "campos_faltantes": campos_faltantes,
@@ -470,47 +375,49 @@ def evaluar_calidad_respuesta(respuesta_json: dict) -> dict:
 # SECCIÓN 5: FUNCIÓN PRINCIPAL DE DEMOSTRACIÓN
 # ==============================================================================
 
-def demo_inferencia():
-    """
-    Ejecuta una demostración de inferencia local con el modelo ajustado.
-    
-    Prueba el modelo con varios casos de uso que representan diferentes
-    tipos de operaciones de la API de e-commerce.
-    
-    La demostración mide:
-    - Tiempo de respuesta por consulta
-    - Validez del JSON generado
-    - Cumplimiento del contrato de la API (campos obligatorios)
-    """
-    
+def _crear_cliente(
+    backend: str,
+    ollama_url: str,
+    ollama_modelo: str,
+    modelo_gguf: str,
+    gpu_layers: int,
+    chat_format: str | None,
+):
+    if backend == "ollama":
+        return OllamaClient(base_url=ollama_url, model=ollama_modelo)
+    if backend == "llama_cpp":
+        return LlamaCppClient(
+            model_path=modelo_gguf,
+            n_gpu_layers=gpu_layers,
+            n_threads=N_THREADS,
+            n_ctx=CONTEXT_SIZE,
+            chat_format=chat_format,
+        )
+    print(f"✗ Backend desconocido: '{backend}'")
+    print("  Opciones válidas: 'ollama' o 'llama_cpp'")
+    sys.exit(1)
+
+
+def demo_inferencia(
+    backend: str = BACKEND,
+    ollama_url: str = OLLAMA_BASE_URL,
+    ollama_modelo: str = OLLAMA_MODEL_NAME,
+    modelo_gguf: str = GGUF_MODEL_PATH,
+    gpu_layers: int = N_GPU_LAYERS,
+    chat_format: str | None = None,
+):
+    """Ejecuta una demostración de inferencia local con el modelo ajustado."""
+
     print("=" * 70)
     print("DEMO DE INFERENCIA LOCAL - MODELO AJUSTADO EN DOMINIO")
-    print(f"Backend: {BACKEND.upper()}")
+    print(f"Backend: {backend.upper()}")
     print("=" * 70)
-    
-    # Inicializa el cliente según el backend seleccionado
+
     print("\nInicializando cliente de inferencia...")
-    
-    if BACKEND == "ollama":
-        cliente = OllamaClient(
-            base_url=OLLAMA_BASE_URL,
-            model=OLLAMA_MODEL_NAME
-        )
-    elif BACKEND == "llama_cpp":
-        cliente = LlamaCppClient(
-            model_path=GGUF_MODEL_PATH,
-            n_gpu_layers=N_GPU_LAYERS,
-            n_threads=N_THREADS,
-            n_ctx=CONTEXT_SIZE
-        )
-    else:
-        print(f"✗ Backend desconocido: '{BACKEND}'")
-        print("  Opciones válidas: 'ollama' o 'llama_cpp'")
-        sys.exit(1)
-    
-    # Casos de prueba que cubren diferentes operaciones de la API
-    # Algunos son similares a los datos de entrenamiento (para verificar aprendizaje)
-    # Otros son nuevos (para evaluar generalización)
+    cliente = _crear_cliente(
+        backend, ollama_url, ollama_modelo, modelo_gguf, gpu_layers, chat_format
+    )
+
     casos_de_prueba = [
         {
             "descripcion": "Consulta de inventario (similar al entrenamiento)",
@@ -538,48 +445,43 @@ def demo_inferencia():
             "tipo": "complejo"
         },
     ]
-    
-    # Almacena los resultados para el resumen final
+
     resultados = []
-    
+
     print(f"\n{'─' * 70}")
     print("EJECUTANDO CASOS DE PRUEBA")
     print(f"{'─' * 70}")
-    
+
     for i, caso in enumerate(casos_de_prueba, 1):
         print(f"\n[{i}/{len(casos_de_prueba)}] {caso['descripcion']} [{caso['tipo'].upper()}]")
         print(f"  Instrucción: {caso['instruccion'][:80]}{'...' if len(caso['instruccion']) > 80 else ''}")
-        print(f"  Respuesta:")
-        
-        # Mide el tiempo de generación
+        print("  Respuesta:")
+
         inicio = time.time()
-        
+
         respuesta_cruda = cliente.generar(
             instruccion=caso["instruccion"],
-            temperature=0.1,    # Temperatura baja para respuestas consistentes en JSON
+            temperature=0.1,
             max_tokens=512,
             stream=False
         )
-        
+
         tiempo_generacion = time.time() - inicio
-        
-        # Procesa y evalúa la respuesta
+
         respuesta_json = formatear_respuesta_json(respuesta_cruda)
         evaluacion = evaluar_calidad_respuesta(respuesta_json)
-        
-        # Muestra la respuesta formateada
-        if "error" not in respuesta_json:
-            print(json.dumps(respuesta_json, ensure_ascii=False, indent=4))
-        else:
+
+        if es_error_de_parseo(respuesta_json):
             print(f"  [RESPUESTA CRUDA]: {respuesta_cruda}")
-        
-        # Muestra métricas de calidad
+        else:
+            print(json.dumps(respuesta_json, ensure_ascii=False, indent=4))
+
         estado = "✓ VÁLIDO" if evaluacion["valido"] else "⚠ PARCIAL"
         print(f"\n  {estado} | Tiempo: {tiempo_generacion:.2f}s | Puntaje: {evaluacion['puntaje']:.0%}")
-        
+
         if evaluacion["campos_faltantes"]:
             print(f"  Campos faltantes: {evaluacion['campos_faltantes']}")
-        
+
         resultados.append({
             "caso": caso["descripcion"],
             "tipo": caso["tipo"],
@@ -587,28 +489,26 @@ def demo_inferencia():
             "puntaje": evaluacion["puntaje"],
             "tiempo_seg": tiempo_generacion
         })
-    
-    # --- Resumen estadístico de la evaluación ---
+
     print(f"\n{'═' * 70}")
     print("RESUMEN DE LA EVALUACIÓN")
     print(f"{'═' * 70}")
-    
+
     casos_validos = sum(1 for r in resultados if r["valido"])
     puntaje_promedio = sum(r["puntaje"] for r in resultados) / len(resultados)
     tiempo_promedio = sum(r["tiempo_seg"] for r in resultados) / len(resultados)
-    
+
     print(f"\n  Casos válidos:     {casos_validos}/{len(resultados)} ({casos_validos/len(resultados):.0%})")
     print(f"  Puntaje promedio:  {puntaje_promedio:.0%}")
     print(f"  Tiempo promedio:   {tiempo_promedio:.2f}s por consulta")
-    
-    print(f"\n  Detalle por caso:")
+
+    print("\n  Detalle por caso:")
     for r in resultados:
         estado = "✓" if r["valido"] else "⚠"
         print(f"    {estado} [{r['tipo']:8}] {r['caso'][:45]:45} {r['puntaje']:.0%} en {r['tiempo_seg']:.1f}s")
-    
+
     print(f"\n{'═' * 70}")
-    
-    # Recomendaciones basadas en los resultados
+
     if puntaje_promedio >= 0.9:
         print("🎉 EXCELENTE: El modelo maneja correctamente el dominio de la API.")
         print("   Considera desplegarlo en producción.")
@@ -620,9 +520,9 @@ def demo_inferencia():
         print("⚠️  MEJORABLE: El modelo necesita más ajuste.")
         print("   Recomendaciones:")
         print("   - Aumentar el dataset de entrenamiento (mínimo 200-500 ejemplos)")
-        print("   - Aumentar num_train_epochs en finetune_qlora.py")
+        print("   - Aumentar --epochs en finetune_qlora.py")
         print("   - Revisar si el formato del sistema prompt coincide con el modelo base")
-    
+
     print("=" * 70)
 
 
@@ -630,13 +530,17 @@ def demo_inferencia():
 # SECCIÓN 6: MODO INTERACTIVO (CHAT EN CONSOLA)
 # ==============================================================================
 
-def modo_interactivo():
+def modo_interactivo(
+    backend: str = BACKEND,
+    ollama_url: str = OLLAMA_BASE_URL,
+    ollama_modelo: str = OLLAMA_MODEL_NAME,
+    modelo_gguf: str = GGUF_MODEL_PATH,
+    gpu_layers: int = N_GPU_LAYERS,
+    chat_format: str | None = None,
+):
     """
     Inicia un chat interactivo en la consola para probar el modelo manualmente.
-    
-    Permite introducir instrucciones en lenguaje natural y ver las llamadas
-    API generadas en tiempo real. Útil para demos y pruebas rápidas.
-    
+
     Comandos especiales:
       'salir' o 'exit' → termina el chat
       'limpiar'        → limpia la pantalla
@@ -644,53 +548,56 @@ def modo_interactivo():
     """
     print("=" * 70)
     print("CHAT INTERACTIVO - Modelo especializado en APIs de e-commerce")
-    print(f"Backend: {BACKEND.upper()} | Escribe 'salir' para terminar")
+    print(f"Backend: {backend.upper()} | Escribe 'salir' para terminar")
     print("=" * 70)
-    
+
     print("\nEjemplos de instrucciones:")
     print("  • 'Consulta el stock del producto SKU-1234 en Madrid'")
     print("  • 'Crea un pedido urgente para el cliente 9999 con 5 unidades de SKU-0001'")
     print("  • 'Aplica un 10% de descuento a todos los productos de la categoría libros'")
     print()
-    
-    # Inicializa el cliente (mismo que en la demo)
-    if BACKEND == "ollama":
-        cliente = OllamaClient()
-    else:
-        cliente = LlamaCppClient()
-    
+
+    cliente = _crear_cliente(
+        backend, ollama_url, ollama_modelo, modelo_gguf, gpu_layers, chat_format
+    )
+
     while True:
         try:
             instruccion = input("\n📝 Tu instrucción: ").strip()
-            
+
             if not instruccion:
                 continue
-            
+
             if instruccion.lower() in ("salir", "exit", "quit"):
                 print("¡Hasta luego!")
                 break
-            
+
             if instruccion.lower() == "ayuda":
                 print("\nEjemplos de instrucciones válidas:")
                 print("  1. Cancela el pedido ORD-55123 y reembolsa al método de pago original")
                 print("  2. ¿Cuál es el estado del envío ES-TRK-2024-9999?")
                 print("  3. Busca productos de electrónica entre 100 y 500 EUR con más de 50 reseñas")
                 continue
-            
+
             print("\n🤖 Llamada API generada:")
-            
+
             inicio = time.time()
             respuesta = cliente.generar(instruccion, stream=True)
             tiempo = time.time() - inicio
-            
-            # Intenta formatear como JSON para mejor legibilidad
+
             respuesta_json = formatear_respuesta_json(respuesta)
-            if "error" not in respuesta_json and not respuesta.strip().startswith("{"):
-                # Solo re-imprime si el streaming no mostró JSON formateado
+            if (
+                not es_error_de_parseo(respuesta_json)
+                and isinstance(respuesta, str)
+                and not respuesta.strip().startswith("{")
+            ):
                 print(json.dumps(respuesta_json, ensure_ascii=False, indent=2))
-            
+
             print(f"\n⏱️  Generado en {tiempo:.2f}s")
-            
+
+        except EOFError:
+            print("\n\nFin de entrada (Ctrl+D). ¡Hasta luego!")
+            break
         except KeyboardInterrupt:
             print("\n\nInterrumpido por el usuario. ¡Hasta luego!")
             break
@@ -700,9 +607,7 @@ def modo_interactivo():
 # PUNTO DE ENTRADA
 # ==============================================================================
 
-if __name__ == "__main__":
-    import argparse
-    
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Inferencia local con modelo ajustado - API e-commerce specialist"
     )
@@ -731,32 +636,58 @@ if __name__ == "__main__":
         help="Nombre del modelo en Ollama (solo para backend ollama)"
     )
     parser.add_argument(
+        "--ollama_url",
+        type=str,
+        default=OLLAMA_BASE_URL,
+        help="URL base del servidor Ollama (por defecto http://localhost:11434)"
+    )
+    parser.add_argument(
         "--gpu_layers",
         type=int,
         default=N_GPU_LAYERS,
         help="Capas en GPU para llama_cpp: -1=todas, 0=solo CPU"
     )
-    
-    args = parser.parse_args()
-    
-    # Aplica los argumentos a las variables globales
-    BACKEND = args.backend
-    GGUF_MODEL_PATH = args.modelo_gguf
-    OLLAMA_MODEL_NAME = args.ollama_modelo
-    N_GPU_LAYERS = args.gpu_layers
-    
-    print(f"\nConfiguración de inferencia:")
-    print(f"  Backend:  {BACKEND}")
-    if BACKEND == "ollama":
-        print(f"  Modelo:   {OLLAMA_MODEL_NAME}")
-        print(f"  URL:      {OLLAMA_BASE_URL}")
+    parser.add_argument(
+        "--chat_format",
+        type=str,
+        default=None,
+        help="Formato de chat para llama_cpp (p.ej. chatml). "
+             "Por defecto None: usa la plantilla embebida en el GGUF.",
+    )
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    return build_arg_parser().parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+
+    print("\nConfiguración de inferencia:")
+    print(f"  Backend:  {args.backend}")
+    if args.backend == "ollama":
+        print(f"  Modelo:   {args.ollama_modelo}")
+        print(f"  URL:      {args.ollama_url}")
     else:
-        print(f"  GGUF:     {GGUF_MODEL_PATH}")
-        print(f"  GPU capas: {N_GPU_LAYERS} (-1=todas)")
+        print(f"  GGUF:     {args.modelo_gguf}")
+        print(f"  GPU capas: {args.gpu_layers} (-1=todas)")
         print(f"  Hilos CPU: {N_THREADS}")
-    
-    # Ejecuta el modo seleccionado
+        print(f"  Chat format: {args.chat_format or 'plantilla del GGUF'}")
+
+    kwargs = dict(
+        backend=args.backend,
+        ollama_url=args.ollama_url,
+        ollama_modelo=args.ollama_modelo,
+        modelo_gguf=args.modelo_gguf,
+        gpu_layers=args.gpu_layers,
+        chat_format=args.chat_format,
+    )
     if args.modo == "demo":
-        demo_inferencia()
+        demo_inferencia(**kwargs)
     else:
-        modo_interactivo()
+        modo_interactivo(**kwargs)
+
+
+if __name__ == "__main__":
+    main()

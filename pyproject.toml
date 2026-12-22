@@ -1,0 +1,17 @@
+[project]
+name = "veritasrag"
+description = "Pipeline de fine-tuning QLoRA, cuantización GGUF e inferencia local"
+requires-python = ">=3.10"
+readme = "README.md"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
