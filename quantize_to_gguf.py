@@ -6,10 +6,10 @@ Propósito: Convertir el modelo fusionado (de finetune_qlora.py) a formato GGUF
 para su despliegue local eficiente con llama.cpp u Ollama.
 
 Flujo del script:
-  1. Verifica que el modelo fusionado existe
+  1. Verifica que el modelo fusionado existe y tiene pesos
   2. Clona/actualiza el repositorio llama.cpp (con el script de conversión)
   3. Convierte el modelo de formato HuggingFace a GGUF (float16)
-  4. Cuantiza el GGUF a INT4/INT8 según la calidad deseada
+  4. Compila llama-quantize con CMake y cuantiza a INT4/INT8
   5. Crea un Modelfile para importar en Ollama (opcional)
 
 Formatos de cuantización disponibles (de menor a mayor calidad/tamaño):
@@ -19,41 +19,35 @@ Formatos de cuantización disponibles (de menor a mayor calidad/tamaño):
   - F16    : float16 sin cuantización, máxima calidad (muy grande)
 
 Requisitos:
-  pip install huggingface_hub
+  pip install -r requirements.txt
   apt-get install git cmake build-essential  (para compilar llama.cpp)
 ==============================================================================
 """
 
-import os
-import sys
-import subprocess
-import shutil
-from pathlib import Path
+from __future__ import annotations
 
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 
 # ==============================================================================
 # SECCIÓN 1: CONFIGURACIÓN DE RUTAS Y PARÁMETROS
 # ==============================================================================
 
-# Directorio donde está el modelo fusionado (salida de finetune_qlora.py)
-# Este modelo debe estar en formato HuggingFace estándar (safetensors)
 MERGED_MODEL_DIR = "./output/merged-model"
-
-# Directorio donde se guardarán los archivos GGUF cuantizados
 GGUF_OUTPUT_DIR = "./output/gguf"
-
-# Nombre del repositorio llama.cpp (se clonará si no existe)
 LLAMA_CPP_DIR = "./llama.cpp"
-
-# Nombre base para los archivos GGUF de salida
 MODEL_NAME = "api-specialist"
-
-# Tipos de cuantización a generar
-# Puedes seleccionar uno o varios; más tipos = más tiempo y espacio en disco
 QUANTIZATION_TYPES = [
-    "Q4_K_M",   # 4-bit, calidad media-alta → RECOMENDADO para la mayoría de casos
-    "Q8_0",     # 8-bit, casi sin pérdida de calidad → Para hardware con más RAM
+    "Q4_K_M",
+    "Q8_0",
 ]
+LLAMA_CPP_GIT_URL = "https://github.com/ggml-org/llama.cpp.git"
+CONVERT_REQUIREMENTS = Path("requirements") / "requirements-convert_hf_to_gguf.txt"
 
 
 # ==============================================================================
@@ -63,283 +57,437 @@ QUANTIZATION_TYPES = [
 def run_command(cmd: list, description: str, cwd: str = None) -> bool:
     """
     Ejecuta un comando del sistema y muestra el progreso.
-    
-    Args:
-        cmd: Lista con el comando y sus argumentos
-        description: Descripción legible del paso que se está ejecutando
-        cwd: Directorio de trabajo para el comando (None = directorio actual)
-    
+
     Returns:
         True si el comando se ejecutó exitosamente, False en caso de error
     """
     print(f"\n>>> {description}")
     print(f"    Comando: {' '.join(cmd)}")
-    
+
     try:
-        result = subprocess.run(
+        subprocess.run(
             cmd,
             cwd=cwd,
             check=True,
-            capture_output=False,  # Muestra la salida en tiempo real
-            text=True
+            capture_output=False,
+            text=True,
         )
-        print(f"    ✓ Completado exitosamente")
+        print("    ✓ Completado exitosamente")
         return True
     except subprocess.CalledProcessError as e:
         print(f"    ✗ Error al ejecutar el comando: {e}")
         return False
     except FileNotFoundError as e:
         print(f"    ✗ Comando no encontrado: {e}")
-        print(f"    Asegúrate de tener instaladas las dependencias necesarias.")
+        print("    Asegúrate de tener instaladas las dependencias necesarias.")
         return False
 
 
 def verificar_dependencias() -> bool:
     """
     Verifica que las herramientas necesarias estén instaladas en el sistema.
-    
-    Herramientas requeridas:
-    - git: para clonar el repositorio llama.cpp
-    - python3: para ejecutar los scripts de conversión de llama.cpp
-    - cmake y make: para compilar llama.cpp (opcional si solo usas Ollama)
-    
+
     Returns:
         True si todas las dependencias están disponibles
     """
     print("Verificando dependencias del sistema...")
     dependencias = ["git", "python3", "cmake"]
     faltantes = []
-    
+
     for dep in dependencias:
         if shutil.which(dep) is None:
             faltantes.append(dep)
             print(f"  ✗ {dep}: NO encontrado")
         else:
             print(f"  ✓ {dep}: OK")
-    
+
     if faltantes:
         print(f"\n⚠️  Dependencias faltantes: {', '.join(faltantes)}")
         print("   Instálalas con:")
         print("   Ubuntu/Debian: sudo apt-get install git cmake build-essential python3-pip")
         print("   macOS: brew install git cmake python3")
         return False
-    
+
     return True
+
+
+def find_weight_files(modelo_dir: str | Path) -> list[Path]:
+    """Localiza pesos HuggingFace (*.safetensors o *.bin) en el directorio fusionado."""
+    root = Path(modelo_dir)
+    if not root.is_dir():
+        return []
+    weight_files = [
+        path for path in (list(root.glob("*.safetensors")) + list(root.glob("*.bin")))
+        if path.is_file()
+    ]
+    return sorted(weight_files)
+
+
+def validate_merged_model_dir(modelo_dir: str | Path) -> list[Path]:
+    """
+    Comprueba que el directorio fusionado existe y contiene pesos.
+
+    Raises:
+        FileNotFoundError: si falta el directorio o los pesos.
+    """
+    root = Path(modelo_dir)
+    if not root.exists():
+        raise FileNotFoundError(
+            f"No se encontró el modelo fusionado en '{root}'. "
+            "Primero ejecuta 'python finetune_qlora.py' para generar el modelo."
+        )
+    if not root.is_dir():
+        raise FileNotFoundError(f"'{root}' no es un directorio de modelo fusionado.")
+
+    weights = find_weight_files(root)
+    if not weights:
+        raise FileNotFoundError(
+            f"No se encontraron pesos del modelo en '{root}'. "
+            "Archivos esperados: *.safetensors o *.bin"
+        )
+    return weights
+
+
+def quantize_binary_candidates(llama_cpp_dir: str | Path) -> list[Path]:
+    """Rutas habituales del binario llama-quantize según versión y plataforma."""
+    root = Path(llama_cpp_dir)
+    names = ["llama-quantize", "llama-quantize.exe", "quantize", "quantize.exe"]
+    relative_dirs = [
+        Path("build") / "bin",
+        Path("build") / "bin" / "Release",
+        Path("build"),
+        Path("build") / "Release",
+        Path("build") / "tools" / "quantize",
+        Path("build") / "tools" / "quantize" / "Release",
+        Path("."),
+    ]
+    candidates: list[Path] = []
+    for directory in relative_dirs:
+        for name in names:
+            candidates.append(root / directory / name)
+    return candidates
+
+
+def find_quantize_binary(llama_cpp_dir: str | Path) -> Path | None:
+    """Devuelve el primer binario de cuantización existente, o None."""
+    for candidate in quantize_binary_candidates(llama_cpp_dir):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def cmake_build_commands(llama_cpp_dir: str | Path) -> list[list[str]]:
+    """Comandos CMake actuales de llama.cpp para construir llama-quantize."""
+    return [
+        ["cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "--build", "build", "--target", "llama-quantize", "-j"],
+    ]
+
+
+def find_conversion_script(llama_cpp_dir: str | Path) -> Path | None:
+    """Localiza convert_hf_to_gguf.py en las rutas conocidas de llama.cpp."""
+    root = Path(llama_cpp_dir)
+    posibles = [
+        root / "convert_hf_to_gguf.py",
+        root / "convert.py",
+        root / "convert" / "convert_hf_to_gguf.py",
+    ]
+    for ruta in posibles:
+        if ruta.is_file():
+            return ruta
+    return None
+
+
+def convert_requirements_path(llama_cpp_dir: str | Path) -> Path | None:
+    """Ruta al requirements específico de conversión HF→GGUF, si existe."""
+    path = Path(llama_cpp_dir) / CONVERT_REQUIREMENTS
+    return path if path.is_file() else None
+
+
+def _package_installed(module_name: str) -> bool:
+    try:
+        __import__(module_name)
+        return True
+    except ImportError:
+        return False
+
+
+def install_convert_requirements(
+    llama_cpp_dir: str | Path,
+    runner: Callable[..., bool] = run_command,
+) -> bool:
+    """
+    Instala solo las dependencias de conversión HF→GGUF.
+
+    Evita llama.cpp/requirements.txt completo. Si torch o transformers ya están
+    instalados, no se fuerza su reinstalación para no pisar ruedas CUDA ni la
+    versión usada en el fine-tuning.
+    """
+    req_path = convert_requirements_path(llama_cpp_dir)
+    if req_path is None:
+        print(
+            "⚠️  No se encontró requirements/requirements-convert_hf_to_gguf.txt. "
+            "Se omite la instalación de dependencias de llama.cpp."
+        )
+        return True
+
+    cmd = [
+        sys.executable, "-m", "pip", "install",
+        "-r", str(CONVERT_REQUIREMENTS),
+        "-q",
+        "--upgrade-strategy", "only-if-needed",
+    ]
+
+    # El requirements de conversión fija wheels CPU de torch y un pin de
+    # transformers. Si ya hay instalaciones, se conservan.
+    constraints: list[str] = []
+    if _package_installed("torch"):
+        constraints.append("torch")
+        print("   Conservando la instalación existente de PyTorch.")
+    if _package_installed("transformers"):
+        constraints.append("transformers")
+        print("   Conservando la instalación existente de transformers.")
+
+    if constraints:
+        # Instala el resto de paquetes listados, saltando los ya presentes críticos.
+        extra_packages = _safe_convert_packages(req_path, skip=set(constraints))
+        if extra_packages:
+            cmd = [
+                sys.executable, "-m", "pip", "install",
+                *extra_packages,
+                "-q",
+                "--upgrade-strategy", "only-if-needed",
+            ]
+        else:
+            print("   Dependencias de conversión ya satisfechas.")
+            return True
+
+    return runner(
+        cmd,
+        "Instalando dependencias de conversión HF→GGUF",
+        cwd=str(llama_cpp_dir),
+    )
+
+
+def _safe_convert_packages(req_path: Path, skip: Iterable[str]) -> list[str]:
+    """
+    Extrae paquetes instalables del requirements de conversión, omitiendo
+    torch/transformers cuando ya están presentes y siguiendo includes relativos.
+    """
+    skip_names = {name.lower() for name in skip}
+    packages: list[str] = []
+    seen_files = set()
+
+    def _consume(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved in seen_files or not path.is_file():
+            return
+        seen_files.add(resolved)
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("-r ") or line.startswith("--requirement"):
+                relative = line.split(None, 1)[1].strip()
+                _consume((path.parent / relative).resolve())
+                continue
+            if line.startswith("-"):
+                # Omite --extra-index-url de wheels CPU para no desviar pip.
+                continue
+            pkg_name = (
+                line.split(";")[0]
+                .split("==")[0]
+                .split(">=")[0]
+                .split("<=")[0]
+                .split("~=")[0]
+                .split("!=")[0]
+                .split("[")[0]
+                .strip()
+                .lower()
+            )
+            if pkg_name in skip_names:
+                continue
+            packages.append(line.split(";")[0].strip())
+
+    _consume(req_path)
+    # Conserva el orden y elimina duplicados.
+    unique: list[str] = []
+    for pkg in packages:
+        if pkg not in unique:
+            unique.append(pkg)
+    return unique
 
 
 # ==============================================================================
 # SECCIÓN 3: CONFIGURACIÓN DE LLAMA.CPP
 # ==============================================================================
 
-def setup_llama_cpp() -> bool:
+def setup_llama_cpp(
+    llama_cpp_dir: str = LLAMA_CPP_DIR,
+    runner: Callable[..., bool] = run_command,
+    install_deps: bool = True,
+) -> bool:
     """
-    Clona y compila el repositorio llama.cpp si no existe.
-    
-    llama.cpp es la implementación en C++ que permite ejecutar modelos GGUF
-    de forma eficiente en CPUs y GPUs con soporte de cuantización nativa.
-    
-    Opciones de compilación:
-    - CPU puro: cmake .. (más compatible, más lento)
-    - Con CUDA: cmake .. -DLLAMA_CUDA=on (más rápido en GPU NVIDIA)
-    - Con Metal: cmake .. -DLLAMA_METAL=on (para GPU en macOS)
-    
-    Para el pipeline de cuantización, solo necesitamos los scripts Python,
-    no es estrictamente necesario compilar los binarios si usamos Ollama.
+    Clona y prepara el repositorio llama.cpp si no existe.
+
+    Si el directorio ya existe y `git pull` falla (modo offline), se emite una
+    advertencia y se continúa con la copia local.
     """
-    llama_path = Path(LLAMA_CPP_DIR)
-    
+    llama_path = Path(llama_cpp_dir)
+
     if llama_path.exists():
-        # Actualiza el repositorio existente
-        print(f"\nActualizando llama.cpp en '{LLAMA_CPP_DIR}'...")
-        success = run_command(
-            ["git", "pull", "origin", "master"],
+        print(f"\nActualizando llama.cpp en '{llama_cpp_dir}'...")
+        success = runner(
+            ["git", "pull", "--ff-only"],
             "Actualizando llama.cpp",
-            cwd=str(llama_path)
+            cwd=str(llama_path),
         )
+        if not success:
+            print(
+                "⚠️  No se pudo actualizar llama.cpp (sin red o remoto no disponible). "
+                "Se continúa con la copia local existente."
+            )
     else:
-        # Clona el repositorio desde GitHub
-        print(f"\nClonando llama.cpp en '{LLAMA_CPP_DIR}'...")
-        success = run_command(
-            ["git", "clone", "https://github.com/ggerganov/llama.cpp.git", LLAMA_CPP_DIR],
-            "Clonando repositorio llama.cpp"
+        print(f"\nClonando llama.cpp en '{llama_cpp_dir}'...")
+        success = runner(
+            ["git", "clone", LLAMA_CPP_GIT_URL, llama_cpp_dir],
+            "Clonando repositorio llama.cpp",
         )
-    
-    if not success:
+        if not success:
+            # Fallback al remoto histórico, que redirige al actual.
+            success = runner(
+                ["git", "clone", "https://github.com/ggerganov/llama.cpp.git", llama_cpp_dir],
+                "Clonando repositorio llama.cpp (espejo histórico)",
+            )
+        if not success:
+            return False
+
+    if install_deps and not install_convert_requirements(llama_path, runner=runner):
+        print("✗ No se pudieron instalar las dependencias de conversión HF→GGUF.")
         return False
-    
-    # Instala las dependencias Python de llama.cpp para la conversión
-    requirements_file = llama_path / "requirements.txt"
-    if requirements_file.exists():
-        run_command(
-            ["pip", "install", "-r", str(requirements_file), "-q"],
-            "Instalando dependencias Python de llama.cpp"
-        )
-    
+
     return True
+
+
+def build_llama_quantize(
+    llama_cpp_dir: str | Path,
+    runner: Callable[..., bool] = run_command,
+) -> Path | None:
+    """Compila llama-quantize con CMake si el binario aún no existe."""
+    existing = find_quantize_binary(llama_cpp_dir)
+    if existing:
+        return existing
+
+    print("\n⚠️  Binario 'llama-quantize' no encontrado.")
+    print("   Compilando llama.cpp con CMake...")
+
+    configure_cmd, build_cmd = cmake_build_commands(llama_cpp_dir)
+    configured = runner(
+        configure_cmd,
+        "Configurando compilación de llama.cpp",
+        cwd=str(llama_cpp_dir),
+    )
+    if not configured:
+        print("   ✗ Falló la configuración CMake de llama.cpp.")
+        return None
+
+    built = runner(
+        build_cmd,
+        "Compilando binario llama-quantize",
+        cwd=str(llama_cpp_dir),
+    )
+    if not built:
+        print("   ✗ No se pudo compilar llama-quantize.")
+        return None
+
+    return find_quantize_binary(llama_cpp_dir)
 
 
 # ==============================================================================
 # SECCIÓN 4: CONVERSIÓN A FORMATO GGUF
 # ==============================================================================
 
-def convertir_a_gguf_f16(modelo_dir: str, output_dir: str, nombre_modelo: str) -> str:
+def convertir_a_gguf_f16(
+    modelo_dir: str,
+    output_dir: str,
+    nombre_modelo: str,
+    llama_cpp_dir: str = LLAMA_CPP_DIR,
+) -> str:
     """
     Convierte el modelo de formato HuggingFace a GGUF en float16.
-    
-    Este es el PRIMER paso de cuantización:
-    HuggingFace (safetensors) → GGUF F16 (paso intermedio)
-    
-    El GGUF F16 sirve como base para generar versiones cuantizadas (Q4, Q8, etc.)
-    Es posible usar el GGUF F16 directamente, pero su tamaño es grande (~14GB para 7B).
-    
-    El script convert_hf_to_gguf.py de llama.cpp:
-    - Lee los pesos del modelo en formato safetensors/pytorch
-    - Reorganiza la arquitectura de pesos al formato GGUF
-    - Escribe los metadatos del modelo (vocab, configuración, arquitectura)
-    - Produce un único archivo .gguf con todo el modelo
-    
-    Args:
-        modelo_dir: Directorio del modelo fusionado en formato HuggingFace
-        output_dir: Directorio donde guardar el GGUF
-        nombre_modelo: Nombre base para el archivo de salida
-    
+
     Returns:
         Ruta al archivo GGUF F16 generado
     """
     os.makedirs(output_dir, exist_ok=True)
     gguf_f16_path = os.path.join(output_dir, f"{nombre_modelo}-f16.gguf")
-    
-    # Busca el script de conversión en el repositorio llama.cpp
-    # El script puede estar en la raíz o en el directorio convert/
-    conversion_script = None
-    posibles_rutas = [
-        os.path.join(LLAMA_CPP_DIR, "convert_hf_to_gguf.py"),
-        os.path.join(LLAMA_CPP_DIR, "convert.py"),
-    ]
-    
-    for ruta in posibles_rutas:
-        if os.path.exists(ruta):
-            conversion_script = ruta
-            break
-    
-    if not conversion_script:
-        print("⚠️  Script de conversión no encontrado en llama.cpp")
-        print("   Intentando con la ruta estándar más reciente...")
-        conversion_script = posibles_rutas[0]
-    
-    # Ejecuta la conversión HuggingFace → GGUF F16
+
+    conversion_script = find_conversion_script(llama_cpp_dir)
+    if conversion_script is None:
+        print("✗ Script de conversión no encontrado en llama.cpp")
+        print("   Rutas esperadas: convert_hf_to_gguf.py o convert/convert_hf_to_gguf.py")
+        sys.exit(1)
+
     success = run_command(
         [
-            "python3", conversion_script,
-            modelo_dir,                    # Directorio del modelo fuente
-            "--outtype", "f16",            # Tipo de salida: float16
-            "--outfile", gguf_f16_path,    # Ruta del archivo GGUF de salida
+            sys.executable, str(conversion_script),
+            modelo_dir,
+            "--outtype", "f16",
+            "--outfile", gguf_f16_path,
         ],
-        f"Convirtiendo modelo HuggingFace a GGUF F16"
+        "Convirtiendo modelo HuggingFace a GGUF F16",
     )
-    
+
     if not success:
         print("\n⚠️  La conversión falló. Verifica que el modelo fusionado está completo.")
         print(f"   Directorio del modelo: {modelo_dir}")
-        print(f"   Contenido esperado: config.json, tokenizer.json, *.safetensors")
+        print("   Contenido esperado: config.json, tokenizer.json, *.safetensors")
         sys.exit(1)
-    
+
     print(f"   ✓ GGUF F16 generado: {gguf_f16_path}")
     return gguf_f16_path
 
 
-def cuantizar_gguf(gguf_f16_path: str, output_dir: str, nombre_modelo: str,
-                   tipos_cuantizacion: list) -> list:
+def cuantizar_gguf(
+    gguf_f16_path: str,
+    output_dir: str,
+    nombre_modelo: str,
+    tipos_cuantizacion: list,
+    llama_cpp_dir: str = LLAMA_CPP_DIR,
+) -> list:
     """
     Cuantiza el modelo GGUF F16 a formatos de menor precisión (Q4, Q8, etc.).
-    
-    SEGUNDO paso: GGUF F16 → GGUF Q4_K_M / Q8_0 / etc.
-    
-    La cuantización reduce los pesos de float16 (16 bits) a enteros de menor
-    precisión, con una pérdida mínima de calidad pero con grandes ganancias:
-    
-    Comparativa de formatos para un modelo de 7B parámetros:
-    ┌──────────┬──────────┬─────────────┬─────────────────┐
-    │ Formato  │ Bits/param│ Tamaño aprox│ RAM mínima      │
-    ├──────────┼──────────┼─────────────┼─────────────────┤
-    │ F16      │ 16       │ ~14 GB      │ ~16 GB          │
-    │ Q8_0     │ 8.5      │ ~7.7 GB     │ ~10 GB          │
-    │ Q4_K_M   │ 4.8      │ ~4.4 GB     │ ~6 GB           │
-    │ Q4_0     │ 4.5      │ ~4.1 GB     │ ~6 GB           │
-    └──────────┴──────────┴─────────────┴─────────────────┘
-    
-    La variante "_K_M" (K-Quants, Medium) usa un esquema de cuantización
-    más sofisticado que el Q4_0 básico, con mejor calidad para igual tamaño.
-    
-    Args:
-        gguf_f16_path: Ruta al GGUF F16 (archivo intermedio)
-        output_dir: Directorio de salida para los GGUF cuantizados
-        nombre_modelo: Nombre base para los archivos de salida
-        tipos_cuantizacion: Lista de tipos de cuantización a aplicar
-    
+
     Returns:
         Lista de rutas a los archivos GGUF cuantizados generados
     """
-    # Busca el binario de cuantización de llama.cpp
-    # El binario se llama 'quantize' o 'llama-quantize' según la versión
-    quantize_bin = None
-    posibles_bins = [
-        os.path.join(LLAMA_CPP_DIR, "build", "bin", "llama-quantize"),
-        os.path.join(LLAMA_CPP_DIR, "build", "bin", "quantize"),
-        os.path.join(LLAMA_CPP_DIR, "quantize"),
-    ]
-    
-    for bin_path in posibles_bins:
-        if os.path.exists(bin_path):
-            quantize_bin = bin_path
-            break
-    
+    quantize_bin = build_llama_quantize(llama_cpp_dir)
     if not quantize_bin:
-        print("\n⚠️  Binario 'quantize' no encontrado.")
-        print("   Compilando llama.cpp para obtener el binario de cuantización...")
-        
-        # Compila llama.cpp si no está compilado
-        build_dir = os.path.join(LLAMA_CPP_DIR, "build")
-        os.makedirs(build_dir, exist_ok=True)
-        
-        run_command(["cmake", "..", "-DCMAKE_BUILD_TYPE=Release"],
-                   "Configurando compilación de llama.cpp", cwd=build_dir)
-        run_command(["make", "-j4", "quantize"],
-                   "Compilando binario de cuantización", cwd=build_dir)
-        
-        # Verifica si la compilación fue exitosa
-        for bin_path in posibles_bins:
-            if os.path.exists(bin_path):
-                quantize_bin = bin_path
-                break
-        
-        if not quantize_bin:
-            print("   ✗ No se pudo compilar llama.cpp.")
-            print("   Alternativa: Usa 'ollama create' directamente (ver Modelfile).")
-            return []
-    
+        print("   ✗ No se encontró ni se pudo compilar llama-quantize.")
+        print("   Alternativa: usa 'ollama create' directamente (ver Modelfile).")
+        return []
+
     archivos_generados = []
-    
+
     for tipo_q in tipos_cuantizacion:
-        # Define la ruta del archivo GGUF cuantizado de salida
         gguf_output = os.path.join(output_dir, f"{nombre_modelo}-{tipo_q.lower()}.gguf")
-        
+
         print(f"\nCuantizando a {tipo_q}...")
         print(f"  Entrada:  {gguf_f16_path}")
         print(f"  Salida:   {gguf_output}")
-        
+
         success = run_command(
-            [quantize_bin, gguf_f16_path, gguf_output, tipo_q],
-            f"Cuantización {tipo_q}"
+            [str(quantize_bin), gguf_f16_path, gguf_output, tipo_q],
+            f"Cuantización {tipo_q}",
         )
-        
+
         if success and os.path.exists(gguf_output):
             tamaño_mb = os.path.getsize(gguf_output) / (1024 * 1024)
             print(f"  ✓ {tipo_q}: {tamaño_mb:.1f} MB")
             archivos_generados.append(gguf_output)
         else:
             print(f"  ✗ Falló la cuantización {tipo_q}")
-    
+
     return archivos_generados
 
 
@@ -350,31 +498,12 @@ def cuantizar_gguf(gguf_f16_path: str, output_dir: str, nombre_modelo: str,
 def crear_modelfile_ollama(gguf_path: str, output_dir: str, nombre_modelo: str) -> str:
     """
     Genera el Modelfile necesario para importar el modelo en Ollama.
-    
-    Ollama es una herramienta que simplifica la descarga y ejecución de LLMs
-    locales. El Modelfile define:
-    - FROM: ruta al archivo GGUF del modelo
-    - PARAMETER: configuración de inferencia (temperatura, contexto, etc.)
-    - SYSTEM: instrucción del sistema por defecto para el modelo
-    - TEMPLATE: plantilla de formato de mensajes (si difiere del estándar)
-    
-    Comandos de uso posterior:
-      ollama create api-specialist -f ./Modelfile
-      ollama run api-specialist "Crea un pedido para el cliente 12345"
-    
-    Args:
-        gguf_path: Ruta absoluta al archivo GGUF a importar en Ollama
-        output_dir: Directorio donde guardar el Modelfile
-        nombre_modelo: Nombre que tendrá el modelo en Ollama
-    
+
     Returns:
         Ruta al Modelfile generado
     """
-    # Usa ruta absoluta en el Modelfile para evitar problemas de paths relativos
     gguf_abs_path = os.path.abspath(gguf_path)
-    
-    # Contenido del Modelfile
-    # El formato sigue la especificación oficial de Ollama
+
     modelfile_content = f"""# Modelfile para Ollama - Modelo especializado en APIs de e-commerce
 # Generado automáticamente por el pipeline de cuantización
 #
@@ -395,50 +524,25 @@ def crear_modelfile_ollama(gguf_path: str, output_dir: str, nombre_modelo: str) 
 FROM {gguf_abs_path}
 
 # --- Parámetros de generación ---
-# temperature: controla la creatividad/aleatoriedad de las respuestas
-#   0.0 = determinista (siempre la misma respuesta)
-#   0.7 = balance entre coherencia y variedad
-#   1.0+ = respuestas más creativas/aleatorias
-#   Para APIs/JSON: usar 0.1-0.3 (queremos respuestas precisas y consistentes)
 PARAMETER temperature 0.1
-
-# top_p: muestreo por núcleo - considera tokens hasta cubrir este % de probabilidad
-#   0.9 = considera tokens que cubren el 90% de probabilidad acumulada
-#   Valores más bajos = respuestas más conservadoras
 PARAMETER top_p 0.9
-
-# top_k: limita la selección a los K tokens más probables en cada paso
-#   40 = valor estándar, buen balance entre calidad y diversidad
 PARAMETER top_k 40
-
-# num_ctx: tamaño de la ventana de contexto en tokens
-#   2048 = suficiente para la mayoría de llamadas API + historial
-#   4096/8192 = para conversaciones largas o documentos extensos
 PARAMETER num_ctx 2048
-
-# repeat_penalty: penaliza la repetición de tokens recientes
-#   1.0 = sin penalización
-#   1.1 = penalización suave (evita frases repetitivas)
 PARAMETER repeat_penalty 1.1
-
-# num_predict: máximo de tokens a generar por respuesta
-#   512 = suficiente para llamadas API estructuradas en JSON
-#   -1 = sin límite (no recomendado para producción)
 PARAMETER num_predict 512
 
 # --- Instrucción del sistema ---
-# Define el rol y comportamiento por defecto del modelo
-# Este SYSTEM prompt se usa cuando no se especifica uno en la petición
 SYSTEM \"\"\"Eres un asistente especializado en integración de APIs de e-commerce.
 Tu tarea es convertir instrucciones en lenguaje natural en llamadas API estructuradas.
 Siempre responde con un objeto JSON válido que incluya: endpoint, method, headers y body.
 Nunca añadas explicaciones adicionales fuera del JSON.\"\"\"
 """
-    
+
+    os.makedirs(output_dir, exist_ok=True)
     modelfile_path = os.path.join(output_dir, "Modelfile")
     with open(modelfile_path, "w", encoding="utf-8") as f:
         f.write(modelfile_content)
-    
+
     print(f"\n✓ Modelfile creado en: {modelfile_path}")
     return modelfile_path
 
@@ -447,117 +551,152 @@ Nunca añadas explicaciones adicionales fuera del JSON.\"\"\"
 # SECCIÓN 6: FUNCIÓN PRINCIPAL DE CUANTIZACIÓN
 # ==============================================================================
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Convierte el modelo fusionado a GGUF y lo cuantiza con llama.cpp"
+    )
+    parser.add_argument(
+        "--merged_dir",
+        type=str,
+        default=MERGED_MODEL_DIR,
+        help="Directorio del modelo HuggingFace fusionado (salida de finetune_qlora.py)",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default=GGUF_OUTPUT_DIR,
+        help="Directorio de salida para los archivos GGUF y el Modelfile",
+    )
+    parser.add_argument(
+        "--quant-types",
+        nargs="+",
+        default=QUANTIZATION_TYPES,
+        help="Tipos de cuantización a generar (ej: Q4_K_M Q8_0)",
+    )
+    parser.add_argument(
+        "--model-name",
+        type=str,
+        default=MODEL_NAME,
+        help="Nombre base de los archivos GGUF y del modelo en Ollama",
+    )
+    parser.add_argument(
+        "--llama-cpp-dir",
+        type=str,
+        default=LLAMA_CPP_DIR,
+        help="Directorio local de llama.cpp (se clona si no existe)",
+    )
+    return parser
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    return build_arg_parser().parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     """
-    Orquesta el pipeline completo de cuantización:
-    1. Verifica dependencias y la existencia del modelo fusionado
-    2. Configura llama.cpp
-    3. Convierte el modelo a GGUF F16
-    4. Cuantiza a los formatos INT4/INT8 especificados
-    5. Genera el Modelfile para Ollama
-    6. Muestra las instrucciones de despliegue final
+    Orquesta el pipeline completo de cuantización.
+
+    Returns:
+        0 si se generó al menos un GGUF cuantizado, distinto de 0 en error.
     """
-    
+    args = parse_args(argv)
+    merged_dir = args.merged_dir
+    output_dir = args.output_dir
+    quant_types = args.quant_types
+    model_name = args.model_name
+    llama_cpp_dir = args.llama_cpp_dir
+
     print("=" * 70)
     print("PIPELINE DE CUANTIZACIÓN: HuggingFace → GGUF (Q4/Q8)")
     print("=" * 70)
-    
-    # --- Verificación previa: el modelo fusionado debe existir ---
-    if not os.path.exists(MERGED_MODEL_DIR):
-        print(f"\n✗ ERROR: No se encontró el modelo fusionado en '{MERGED_MODEL_DIR}'")
-        print("   Primero ejecuta 'python finetune_qlora.py' para generar el modelo.")
-        sys.exit(1)
-    
-    # Verifica que el directorio contiene los archivos esperados
-    archivos_modelo = list(Path(MERGED_MODEL_DIR).glob("*.safetensors")) + \
-                      list(Path(MERGED_MODEL_DIR).glob("*.bin"))
-    
-    if not archivos_modelo:
-        print(f"\n⚠️  ADVERTENCIA: No se encontraron pesos del modelo en '{MERGED_MODEL_DIR}'")
-        print("   Archivos esperados: *.safetensors o *.bin")
-    else:
-        print(f"\n✓ Modelo encontrado: {len(archivos_modelo)} archivo(s) de pesos")
-        for archivo in archivos_modelo:
-            tamaño = os.path.getsize(archivo) / (1024**3)
-            print(f"   - {archivo.name}: {tamaño:.2f} GB")
-    
-    # --- Paso 1: Verificar dependencias del sistema ---
+
+    try:
+        archivos_modelo = validate_merged_model_dir(merged_dir)
+    except FileNotFoundError as exc:
+        print(f"\n✗ ERROR: {exc}")
+        return 1
+
+    print(f"\n✓ Modelo encontrado: {len(archivos_modelo)} archivo(s) de pesos")
+    for archivo in archivos_modelo:
+        tamaño = os.path.getsize(archivo) / (1024**3)
+        print(f"   - {archivo.name}: {tamaño:.2f} GB")
+
     if not verificar_dependencias():
         print("\n⚠️  Continuando de todas formas (algunas funciones pueden fallar)...")
-    
-    # --- Paso 2: Configurar llama.cpp ---
-    if not setup_llama_cpp():
+
+    if not setup_llama_cpp(llama_cpp_dir):
         print("\n✗ No se pudo configurar llama.cpp. Abortando.")
-        sys.exit(1)
-    
-    os.makedirs(GGUF_OUTPUT_DIR, exist_ok=True)
-    
-    # --- Paso 3: Convertir a GGUF F16 ---
+        return 1
+
+    os.makedirs(output_dir, exist_ok=True)
+
     print(f"\n{'─'*70}")
     print("PASO 1/3: Conversión a GGUF F16 (formato intermedio)")
     print(f"{'─'*70}")
-    
+
     gguf_f16_path = convertir_a_gguf_f16(
-        MERGED_MODEL_DIR,
-        GGUF_OUTPUT_DIR,
-        MODEL_NAME
+        merged_dir,
+        output_dir,
+        model_name,
+        llama_cpp_dir=llama_cpp_dir,
     )
-    
-    # --- Paso 4: Cuantizar a formatos comprimidos ---
+
     print(f"\n{'─'*70}")
-    print(f"PASO 2/3: Cuantización a {QUANTIZATION_TYPES}")
+    print(f"PASO 2/3: Cuantización a {quant_types}")
     print(f"{'─'*70}")
-    
+
     archivos_cuantizados = cuantizar_gguf(
         gguf_f16_path,
-        GGUF_OUTPUT_DIR,
-        MODEL_NAME,
-        QUANTIZATION_TYPES
+        output_dir,
+        model_name,
+        quant_types,
+        llama_cpp_dir=llama_cpp_dir,
     )
-    
-    # --- Paso 5: Crear Modelfile para Ollama ---
+
+    if not archivos_cuantizados:
+        print("\n✗ ERROR: No se generó ningún archivo GGUF cuantizado.")
+        print("   Revisa la compilación de llama-quantize y los tipos pedidos.")
+        return 1
+
     print(f"\n{'─'*70}")
     print("PASO 3/3: Generando Modelfile para Ollama")
     print(f"{'─'*70}")
-    
-    # Usa el primer GGUF cuantizado generado (preferiblemente Q4_K_M)
-    gguf_para_ollama = archivos_cuantizados[0] if archivos_cuantizados else gguf_f16_path
-    
+
+    gguf_para_ollama = archivos_cuantizados[0]
     modelfile_path = crear_modelfile_ollama(
         gguf_para_ollama,
-        GGUF_OUTPUT_DIR,
-        MODEL_NAME
+        output_dir,
+        model_name,
     )
-    
-    # --- Resumen final con instrucciones de despliegue ---
+
     print("\n" + "=" * 70)
     print("CUANTIZACIÓN COMPLETADA - INSTRUCCIONES DE DESPLIEGUE")
     print("=" * 70)
-    
+
     print("\n📦 Archivos generados:")
     for archivo in [gguf_f16_path] + archivos_cuantizados + [modelfile_path]:
         if os.path.exists(archivo):
             tamaño = os.path.getsize(archivo) / (1024**2)
             print(f"   ✓ {archivo} ({tamaño:.0f} MB)")
-    
+
     print("\n🚀 OPCIÓN A: Despliegue con Ollama (MÁS FÁCIL)")
     print("   # Instalar Ollama: https://ollama.ai/download")
-    print(f"   ollama create {MODEL_NAME} -f {modelfile_path}")
-    print(f"   ollama run {MODEL_NAME}")
-    print(f"   # Servidor API automático en: http://localhost:11434")
-    
+    print(f"   ollama create {model_name} -f {modelfile_path}")
+    print(f"   ollama run {model_name}")
+    print("   # Servidor API automático en: http://localhost:11434")
+
     print("\n🔧 OPCIÓN B: Despliegue directo con llama.cpp")
-    if archivos_cuantizados:
-        gguf = archivos_cuantizados[0]
-        print(f"   # Servidor HTTP local:")
-        print(f"   {LLAMA_CPP_DIR}/build/bin/llama-server -m {gguf} --port 8080 -c 2048")
-        print(f"   # Inferencia en consola:")
-        print(f"   {LLAMA_CPP_DIR}/build/bin/llama-cli -m {gguf} -p 'Tu instrucción aquí'")
-    
+    gguf = archivos_cuantizados[0]
+    print("   # Servidor HTTP local:")
+    print(f"   {llama_cpp_dir}/build/bin/llama-server -m {gguf} --port 8080 -c 2048")
+    print("   # Inferencia en consola:")
+    print(f"   {llama_cpp_dir}/build/bin/llama-cli -m {gguf} -p 'Tu instrucción aquí'")
+
     print("\n📊 Para usar con el script de inferencia Python:")
     print("   python local_inference.py")
     print("=" * 70)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
