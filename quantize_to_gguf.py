@@ -362,8 +362,9 @@ def setup_llama_cpp(
         if not success:
             return False
 
-    if install_deps:
-        install_convert_requirements(llama_path, runner=runner)
+    if install_deps and not install_convert_requirements(llama_path, runner=runner):
+        print("✗ No se pudieron instalar las dependencias de conversión HF→GGUF.")
+        return False
 
     return True
 

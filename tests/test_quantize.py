@@ -120,3 +120,21 @@ def test_setup_llama_cpp_clone_falla(tmp_path: Path):
 
     ok = setup_llama_cpp(str(llama_dir), runner=fake_runner, install_deps=False)
     assert ok is False
+
+
+def test_setup_llama_cpp_falla_si_pip_falla(tmp_path: Path):
+    llama_dir = tmp_path / "llama.cpp"
+    llama_dir.mkdir()
+    req = llama_dir / "requirements"
+    req.mkdir()
+    (req / "requirements-convert_hf_to_gguf.txt").write_text("gguf\n", encoding="utf-8")
+
+    def fake_runner(cmd, description, cwd=None):
+        if cmd[:2] == ["git", "pull"]:
+            return True
+        if "pip" in cmd:
+            return False
+        return True
+
+    ok = setup_llama_cpp(str(llama_dir), runner=fake_runner, install_deps=True)
+    assert ok is False

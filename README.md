@@ -127,6 +127,8 @@ python finetune_qlora.py \
 
 `--hf_dataset` es obligatorio junto con `--use_real_data`. Se aceptan datasets con
 columna `messages` y datasets Alpaca (`instruction`, `input`, `output`).
+Las filas Alpaca vacías se omiten. No se inyecta el system prompt de e-commerce
+salvo que pases `--system_prompt`.
 
 Por seguridad, `trust_remote_code` está desactivado. Actívalo solo si el modelo lo exige:
 
@@ -139,6 +141,10 @@ Para reanudar un entrenamiento interrumpido (nunca ocurre en silencio):
 ```bash
 python finetune_qlora.py --resume --output_dir "./output/qlora-adapter"
 ```
+
+Si lanzas una corrida nueva en el mismo `--output_dir`, los `checkpoint-*`
+anteriores se archivan en `previous-checkpoints-*` para que un `--resume`
+posterior no retome un entrenamiento distinto.
 
 ### Parámetros LoRA recomendados por tamaño de dataset
 

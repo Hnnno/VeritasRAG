@@ -7,10 +7,14 @@ import pytest
 from finetune_qlora import (
     adapt_sft_config_kwargs,
     alpaca_to_messages,
+    archive_existing_checkpoints,
+    assistant_only_loss_supported,
     checkpoint_step,
     example_to_messages,
     find_last_checkpoint,
+    find_resume_checkpoint,
     generate_synthetic_api_dataset,
+    is_usable_training_example,
     list_checkpoints,
     parse_args,
     resolve_attn_implementation,
@@ -58,6 +62,16 @@ def test_example_to_messages_alpaca():
         {"instruction": "Suma", "input": "2+2", "output": "4"}
     )
     assert messages[-1]["content"] == "4"
+    assert all(msg["role"] != "system" for msg in messages)
+
+
+def test_alpaca_vacio_no_es_usable():
+    assert is_usable_training_example(
+        {"instruction": "Di hola", "input": "", "output": "   "}
+    ) is False
+    assert is_usable_training_example(
+        {"instruction": "Di hola", "input": "", "output": "Hola"}
+    ) is True
 
 
 def test_dataset_sintetico_usa_messages():
@@ -84,6 +98,31 @@ def test_checkpoints_se_ordenan_numericamente(tmp_path: Path):
     assert last is not None
     assert Path(last).name == "checkpoint-100"
     assert checkpoint_step("checkpoint-100") == 100
+
+
+def test_resume_elige_checkpoint_mas_reciente(tmp_path: Path):
+    older = tmp_path / "checkpoint-150"
+    newer = tmp_path / "checkpoint-50"
+    older.mkdir()
+    newer.mkdir()
+    older_mtime = older.stat().st_mtime
+    newer.touch()
+    # Garantiza que el checkpoint corto es más reciente aunque el paso sea menor.
+    import os
+    os.utime(newer, (older_mtime + 10, older_mtime + 10))
+
+    resume_from = find_resume_checkpoint(tmp_path)
+    assert resume_from is not None
+    assert Path(resume_from).name == "checkpoint-50"
+
+
+def test_corrida_nueva_archiva_checkpoints_previos(tmp_path: Path):
+    (tmp_path / "checkpoint-100").mkdir()
+    archived = archive_existing_checkpoints(tmp_path)
+    assert archived is not None
+    assert not (tmp_path / "checkpoint-100").exists()
+    assert (archived / "checkpoint-100").is_dir()
+    assert find_last_checkpoint(tmp_path) is None
 
 
 def test_cli_use_real_data_exige_hf_dataset():
@@ -117,6 +156,10 @@ def test_cli_flags_entrenamiento():
     assert args.resume is True
     assert args.attn == "sdpa"
     assert args.trust_remote_code is True
+    assert args.system_prompt is None
+
+    custom = parse_args(["--system_prompt", "Eres un asistente útil."])
+    assert custom.system_prompt == "Eres un asistente útil."
 
 
 def test_attn_auto_fallback_sdpa(monkeypatch):
@@ -174,3 +217,18 @@ def test_adapt_sft_config_api_antigua():
     assert adapted["max_seq_length"] == 2048
     assert adapted["logging_dir"] == "./logs"
     assert adapted["warmup_ratio"] == 0.03
+
+
+def test_assistant_only_loss_detecta_marcadores():
+    class Tok:
+        chat_template = "{% generation %}{{ content }}{% endgeneration %}"
+
+    assert assistant_only_loss_supported(Tok()) is True
+
+
+def test_assistant_only_loss_sin_trl_ni_marcadores():
+    class Tok:
+        chat_template = "{{ messages }}"
+
+    # Sin marcadores y sin TRL instalado en CI, debe desactivarse.
+    assert assistant_only_loss_supported(Tok()) is False

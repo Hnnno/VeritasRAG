@@ -116,18 +116,58 @@ def list_checkpoints(output_dir: str | Path) -> list[Path]:
 
 def find_last_checkpoint(output_dir: str | Path) -> str | None:
     """Devuelve la ruta del checkpoint con el mayor número de paso, o None."""
+    checkpoints = [
+        path for path in list_checkpoints(output_dir) if checkpoint_step(path) >= 0
+    ]
+    if not checkpoints:
+        return None
+    return str(checkpoints[-1])
+
+
+def find_resume_checkpoint(output_dir: str | Path) -> str | None:
+    """
+    Elige el checkpoint a reanudar.
+
+    Prioriza el más reciente por fecha de modificación para no retomar un
+    entrenamiento anterior con un número de paso más alto. El paso numérico
+    desempata si dos directorios tienen la misma mtime.
+    """
+    checkpoints = [
+        path for path in list_checkpoints(output_dir) if checkpoint_step(path) >= 0
+    ]
+    if not checkpoints:
+        return None
+    latest = max(
+        checkpoints,
+        key=lambda path: (path.stat().st_mtime, checkpoint_step(path)),
+    )
+    return str(latest)
+
+
+def archive_existing_checkpoints(output_dir: str | Path) -> Path | None:
+    """
+    Mueve checkpoints previos fuera del directorio activo.
+
+    Una corrida nueva no debe dejar checkpoints antiguos que un `--resume`
+    posterior pudiera confundir con el entrenamiento actual.
+    """
     checkpoints = list_checkpoints(output_dir)
     if not checkpoints:
         return None
-    last = checkpoints[-1]
-    if checkpoint_step(last) < 0:
-        return None
-    return str(last)
+
+    from datetime import datetime
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    archive_dir = Path(output_dir) / f"previous-checkpoints-{stamp}"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for checkpoint in checkpoints:
+        checkpoint.rename(archive_dir / checkpoint.name)
+    return archive_dir
 
 
 def alpaca_to_messages(
     example: dict[str, Any],
-    system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
+    system_prompt: str | None = None,
 ) -> list[dict[str, str]]:
     """
     Convierte un ejemplo Alpaca (instruction, input, output) a mensajes de chat.
@@ -157,7 +197,7 @@ def alpaca_to_messages(
 
 def example_to_messages(
     example: dict[str, Any],
-    system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
+    system_prompt: str | None = None,
 ) -> list[dict[str, str]]:
     """Normaliza un ejemplo con `messages` o formato Alpaca a una lista de mensajes."""
     raw_messages = example.get("messages")
@@ -175,6 +215,51 @@ def example_to_messages(
         "Formato de dataset no soportado. Se espera 'messages' o "
         "Alpaca ('instruction', 'input', 'output')."
     )
+
+
+def is_usable_training_example(
+    example: dict[str, Any],
+    system_prompt: str | None = None,
+) -> bool:
+    """True si el ejemplo se puede convertir a mensajes de entrenamiento."""
+    try:
+        example_to_messages(example, system_prompt=system_prompt)
+        return True
+    except (ValueError, json.JSONDecodeError, TypeError):
+        return False
+
+
+def assistant_only_loss_supported(tokenizer: Any) -> bool:
+    """
+    True si el tokenizer/TRL puede entrenar solo tokens del asistente.
+
+    TRL parchea plantillas conocidas (Qwen, Llama, …). Si no hay marcadores
+    `{% generation %}` ni plantilla de entrenamiento, se desactiva el flag
+    para no abortar SFTTrainer después de cargar el modelo.
+    """
+    template = getattr(tokenizer, "chat_template", None) or ""
+    if "generation" in template:
+        return True
+
+    try:
+        from trl import get_training_chat_template
+    except ImportError:
+        return False
+
+    try:
+        patched = get_training_chat_template(
+            tokenizer,
+            require_prefix_preservation=False,
+        )
+    except TypeError:
+        try:
+            patched = get_training_chat_template(tokenizer)
+        except Exception:  # noqa: BLE001 - plantilla no soportada
+            return False
+    except Exception:  # noqa: BLE001 - plantilla no soportada
+        return False
+
+    return bool(patched)
 
 
 def validate_training_cli(
@@ -549,6 +634,7 @@ def get_training_config(
     learning_rate: float = 2e-4,
     max_length: int = 2048,
     use_bf16: bool | None = None,
+    assistant_only_loss: bool = True,
 ):
     """
     Define los hiperparámetros del proceso de entrenamiento supervisado (SFT).
@@ -589,7 +675,7 @@ def get_training_config(
         "eval_strategy": "steps",
         "save_total_limit": 3,
         "load_best_model_at_end": True,
-        "assistant_only_loss": True,
+        "assistant_only_loss": assistant_only_loss,
     }
 
     supported = supported_init_params(SFTConfig)
@@ -606,14 +692,29 @@ def get_training_config(
 # SECCIÓN 7: FUNCIÓN PRINCIPAL DE ENTRENAMIENTO
 # ==============================================================================
 
-def _prepare_hf_dataset(hf_dataset_name: str):
+def _prepare_hf_dataset(hf_dataset_name: str, system_prompt: str | None = None):
     """Carga un dataset HF y lo normaliza a la columna `messages`."""
     from datasets import load_dataset
 
     dataset = load_dataset(hf_dataset_name, split="train")
+    original_size = len(dataset)
+
+    dataset = dataset.filter(
+        lambda example: is_usable_training_example(example, system_prompt=system_prompt)
+    )
+    skipped = original_size - len(dataset)
+    if skipped:
+        print(f"   Se omitieron {skipped} ejemplos vacíos o con formato inválido.")
+    if len(dataset) == 0:
+        raise ValueError(
+            f"El dataset '{hf_dataset_name}' no contiene ejemplos utilizables "
+            "tras filtrar filas vacías o inválidas."
+        )
 
     def _map_example(example):
-        return {"messages": example_to_messages(example)}
+        return {
+            "messages": example_to_messages(example, system_prompt=system_prompt)
+        }
 
     dataset = dataset.map(_map_example, remove_columns=dataset.column_names)
     return dataset.train_test_split(test_size=0.1, seed=42)
@@ -632,6 +733,7 @@ def train(
     learning_rate: float = 2e-4,
     lora_rank: int = 16,
     max_length: int = 2048,
+    system_prompt: str | None = None,
 ):
     """
     Función principal que orquesta todo el pipeline de ajuste fino.
@@ -669,7 +771,7 @@ def train(
         print(f"   Dataset sintético: {len(train_data)} entrenamiento, {len(eval_data)} validación")
     else:
         validate_training_cli(use_real_data=True, hf_dataset=hf_dataset_name)
-        split = _prepare_hf_dataset(hf_dataset_name)
+        split = _prepare_hf_dataset(hf_dataset_name, system_prompt=system_prompt)
         train_dataset = split["train"]
         eval_dataset = split["test"]
         print(f"   Dataset HF '{hf_dataset_name}': {len(train_dataset)} train, {len(eval_dataset)} eval")
@@ -730,12 +832,22 @@ def train(
 
     print("\n[5/7] Configurando SFTTrainer...")
 
+    use_assistant_only_loss = assistant_only_loss_supported(tokenizer)
+    if use_assistant_only_loss:
+        print("   Pérdida solo sobre tokens del asistente: activada")
+    else:
+        print(
+            "   Pérdida solo sobre tokens del asistente: desactivada "
+            "(la plantilla de chat no es compatible)"
+        )
+
     training_config = get_training_config(
         output_dir,
         num_train_epochs=num_train_epochs,
         learning_rate=learning_rate,
         max_length=max_length,
         use_bf16=use_bf16,
+        assistant_only_loss=use_assistant_only_loss,
     )
 
     trainer_kwargs = {
@@ -756,17 +868,17 @@ def train(
 
     last_checkpoint = None
     if resume:
-        last_checkpoint = find_last_checkpoint(output_dir)
+        last_checkpoint = find_resume_checkpoint(output_dir)
         if last_checkpoint:
             print(f"   Reanudando desde checkpoint: {last_checkpoint}")
         else:
             print("   --resume activo, pero no hay checkpoints previos. Entrenando desde cero.")
     else:
-        existing = find_last_checkpoint(output_dir)
-        if existing:
+        archived = archive_existing_checkpoints(output_dir)
+        if archived:
             print(
-                f"   Hay checkpoints en '{output_dir}' ({existing}), "
-                "pero no se reanudará salvo que pases --resume."
+                f"   Checkpoints de una corrida anterior movidos a '{archived}'. "
+                "Esta ejecución empieza desde cero; usa --resume para continuar."
             )
 
     train_result = trainer.train(resume_from_checkpoint=last_checkpoint)
@@ -903,6 +1015,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2048,
         help="Longitud máxima de secuencia en tokens",
     )
+    parser.add_argument(
+        "--system_prompt",
+        type=str,
+        default=None,
+        help="System prompt opcional al convertir datasets Alpaca. "
+             "Por defecto no se inyecta ninguno.",
+    )
     return parser
 
 
@@ -943,4 +1062,5 @@ if __name__ == "__main__":
         learning_rate=args.learning_rate,
         lora_rank=args.lora_rank,
         max_length=args.max_length,
+        system_prompt=args.system_prompt,
     )

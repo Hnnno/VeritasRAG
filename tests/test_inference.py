@@ -46,6 +46,12 @@ def test_formatear_json_lista():
     assert es_error_de_parseo(parsed)
 
 
+def test_formatear_lista_envuelta_en_texto():
+    raw = "Resultado:\n" + json.dumps([VALID_API])
+    parsed = formatear_respuesta_json(raw)
+    assert es_error_de_parseo(parsed)
+
+
 def test_formatear_respuesta_no_string():
     parsed = formatear_respuesta_json(None)
     assert es_error_de_parseo(parsed)

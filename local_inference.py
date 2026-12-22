@@ -297,7 +297,12 @@ def formatear_respuesta_json(respuesta: Any) -> dict:
     except json.JSONDecodeError:
         pass
 
+    inicio_lista = texto.find("[")
     inicio = texto.find("{")
+    # Si la primera estructura JSON es una lista, no extraer el objeto interno.
+    if inicio_lista != -1 and (inicio == -1 or inicio_lista < inicio):
+        return _parse_error(respuesta)
+
     fin = texto.rfind("}") + 1
 
     if inicio != -1 and fin > inicio:
